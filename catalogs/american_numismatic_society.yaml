@@ -5,7 +5,7 @@ metadata:
 sources:
   american_numismatic_society:
     description: American Numismatic Society
-    driver: csv
+    driver: sequential_csv
     metadata:
       data_path: american_numismatic_society
       config: american_numismatic_society
