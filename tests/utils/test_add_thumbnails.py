@@ -163,6 +163,56 @@ def mock_object_pages(requests_mock, urls, blocked):
             requests_mock.get(record_url, text=page, headers={'content-type': 'text/html'})
 
 
+def test_add_thumbnails_drops_malformed_jsonld(mock_collection, monkeypatch):
+    def mock_get_thumbnail(id):
+        if id == url(0):
+            raise json.JSONDecodeError("Expecting ',' delimiter", "doc", 175)
+        return f'{id}.jpg'
+
+    monkeypatch.setattr('dlme_airflow.utils.add_thumbnails.get_thumbnail', mock_get_thumbnail)
+    write_records(mock_collection, [url(i) for i in range(100)])
+
+    add_thumbnails(collection=mock_collection)
+
+    # the malformed record is dropped and left out of the cache so a fixed page is picked up later
+    assert url(0) not in read_records(mock_collection)['Record URL'].values
+    assert len(read_records(mock_collection)) == 99
+    with open(cache_path(mock_collection)) as f:
+        assert url(0) not in json.load(f)
+
+
+def test_malformed_rate_counts_cached_records(mock_collection, monkeypatch):
+    # 6 malformed out of 25 lookups is fine when the other 975 records are cached
+    with open(cache_path(mock_collection), 'w') as f:
+        json.dump({url(i): f'{url(i)}.jpg' for i in range(25, 1000)}, f)
+
+    def mock_get_thumbnail(id):
+        if int(id.rsplit('/', 1)[-1]) < 6:
+            raise json.JSONDecodeError("Expecting ',' delimiter", "doc", 175)
+        return f'{id}.jpg'
+
+    monkeypatch.setattr('dlme_airflow.utils.add_thumbnails.get_thumbnail', mock_get_thumbnail)
+    write_records(mock_collection, [url(i) for i in range(1000)])
+
+    add_thumbnails(collection=mock_collection)
+
+    assert len(read_records(mock_collection)) == 994
+
+
+def test_add_thumbnails_fails_when_most_jsonld_is_malformed(mock_collection, monkeypatch):
+    def mock_get_thumbnail(id):
+        raise json.JSONDecodeError("Expecting value", "doc", 0)
+
+    monkeypatch.setattr('dlme_airflow.utils.add_thumbnails.get_thumbnail', mock_get_thumbnail)
+    write_records(mock_collection, [url(i) for i in range(100)])
+
+    with pytest.raises(RuntimeError, match='100 of 100 records have malformed JSON-LD'):
+        add_thumbnails(collection=mock_collection)
+
+    # the working data is left untouched
+    assert 'thumbnail' not in read_records(mock_collection).columns
+
+
 def test_add_thumbnails_does_not_cache_http_errors(mock_collection, requests_mock):
     urls = [url(i) for i in range(100)]
     mock_object_pages(requests_mock, urls, blocked={url(0)})
@@ -210,7 +260,7 @@ def test_get_thumbnail_no_schema():
 
 
 def test_get_thumbnail_json_decode_error_is_raised():
-    # Broken JSON-LD is raised so add_thumbnails counts it as a failure instead of caching it
+    # Broken JSON-LD is raised so add_thumbnails can drop the record without caching it
     with (
         patch('dlme_airflow.utils.add_thumbnails.get_schema', side_effect=json.JSONDecodeError("Expecting value", "doc", 0)),
         pytest.raises(json.JSONDecodeError),
