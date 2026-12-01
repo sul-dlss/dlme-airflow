@@ -25,6 +25,11 @@ TIMEOUT = (10, 30)
 # provider shows up as a failed task instead of quietly dropped records
 MAX_FAILURE_RATE = 0.02
 
+# Records whose page has malformed JSON-LD are dropped rather than failing the
+# task, since retrying won't fix the provider's data. Fail anyway if this share
+# of the collection is malformed, which suggests the provider changed its pages.
+MAX_MALFORMED_RATE = 0.02
+
 # Save the cache after this many lookups so a failed run keeps its progress
 SAVE_EVERY = 500
 
@@ -61,8 +66,20 @@ def add_thumbnails(**kwargs) -> None:
     urls = [url for url in df["Record URL"].unique() if url not in cache]
     logger.info(f"{len(cache)} thumbnails cached, looking up {len(urls)}")
 
-    failures = lookup_thumbnails(urls, cache, cache_path)
+    failures, malformed = lookup_thumbnails(urls, cache, cache_path)
     save_cache(cache, cache_path)
+
+    if malformed:
+        logger.warning(
+            f"dropping {len(malformed)} records whose pages have malformed JSON-LD: "
+            + ", ".join(malformed)
+        )
+    record_count = df["Record URL"].nunique()
+    if len(malformed) / record_count > MAX_MALFORMED_RATE:
+        raise RuntimeError(
+            f"{len(malformed)} of {record_count} records have malformed JSON-LD; "
+            "the provider may have changed its pages"
+        )
 
     if urls and len(failures) / len(urls) > MAX_FAILURE_RATE:
         raise RuntimeError(
@@ -76,15 +93,23 @@ def add_thumbnails(**kwargs) -> None:
     df.to_json(working_json, orient="records")
 
 
-def lookup_thumbnails(urls, cache, cache_path) -> list:
-    """Look up thumbnails for urls, adding results to cache. Returns the urls that failed."""
+def lookup_thumbnails(urls, cache, cache_path) -> tuple[list, list]:
+    """Look up thumbnails for urls, adding results to cache.
+
+    Returns the urls that failed, and the urls whose pages have malformed JSON-LD.
+    Neither is cached, so the next run looks them up again.
+    """
     failures = []
+    malformed = []
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
         futures = {executor.submit(get_thumbnail, url): url for url in urls}
         for count, future in enumerate(as_completed(futures), start=1):
             url = futures[future]
             try:
                 cache[url] = future.result()
+            except json.JSONDecodeError as e:
+                logger.warning(f"malformed JSON-LD for {url}: {e}")
+                malformed.append(url)
             # catch everything so one bad record can't stop the run; an exception
             # escaping here would also make the executor wait on every queued lookup
             except Exception as e:  # noqa: BLE001
@@ -95,15 +120,14 @@ def lookup_thumbnails(urls, cache, cache_path) -> list:
                 save_cache(cache, cache_path)
                 logger.info(f"looked up {count} of {len(urls)} thumbnails")
 
-    return failures
+    return failures, malformed
 
 
 def get_thumbnail(id) -> str | None:
     """Returns the thumbnail url for a record, or None if its page has none.
 
     HTTP errors and unparseable JSON-LD are raised rather than returned as None,
-    so they count as failed lookups and are retried on the next run instead of
-    being cached as "no thumbnail".
+    so they are retried on the next run instead of being cached as "no thumbnail".
     """
     url = id
     logger.debug(f"getting thumbnail for {url}")
